@@ -10,11 +10,11 @@ from serpapi import GoogleSearch
 
 
 class ResearchAgent:
-    """LLM‑powered researcher that combines OpenAI o‑series model with SerpAPI."""
+    """LLM-powered researcher that combines an OpenAI model with SerpAPI."""
 
     def __init__(
         self,
-        model: str = "o3",
+        model: str = "gpt-6.2-sol",
         topn: int = 10,
         debug: bool = False,
         openai_key: t.Optional[str] = None,
@@ -30,23 +30,24 @@ class ResearchAgent:
 
         self.client = OpenAI(api_key=self.openai_key)
 
+        # Responses API function tools are flat (name at the top level).
+        # strict=False keeps the previous non-strict Chat Completions behavior.
         self.tools = [
             {
                 "type": "function",
-                "function": {
-                    "name": "search_web",
-                    "description": "Search Google and return the top result snippets.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "query": {
-                                "type": "string",
-                                "description": "Google search string",
-                            }
-                        },
-                        "required": ["query"],
+                "name": "search_web",
+                "description": "Search Google and return the top result snippets.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Google search string",
+                        }
                     },
+                    "required": ["query"],
                 },
+                "strict": False,
             }
         ]
 
@@ -78,52 +79,57 @@ class ResearchAgent:
         ) or "No results found."
 
     def run(self, question: str) -> dict[str, t.Any]:
-        messages = [
+        # GPT-6.2 Sol tool calling requires the Responses API.
+        # previous_response_id carries prior output, including reasoning items.
+        input_items: list[dict[str, t.Any]] = [
             {"role": "system", "content": self.sys_prompt},
             {"role": "user", "content": question},
         ]
+        previous_response_id: t.Optional[str] = None
         steps: list[dict[str, t.Any]] = []
 
         while True:
             if self.debug:
-                print("[DEBUG] → OpenAI chat.completions.create request …")
+                print("[DEBUG] → OpenAI responses.create request …")
 
-            resp = self.client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                tools=self.tools,
-                tool_choice="auto",
-            )
-            msg = resp.choices[0].message
+            kwargs: dict[str, t.Any] = {
+                "model": self.model,
+                "tools": self.tools,
+                "tool_choice": "auto",
+                "input": input_items,
+            }
+            if previous_response_id is not None:
+                kwargs["previous_response_id"] = previous_response_id
 
-            if msg.tool_calls:
-                # append assistant message FIRST (per API contract)
-                messages.append(msg)
+            resp = self.client.responses.create(**kwargs)
+            previous_response_id = resp.id
 
-                # fetch all tool results concurrently
+            calls = [item for item in resp.output if getattr(item, "type", None) == "function_call"]
+
+            if calls:
                 def fetch(call):
-                    args = json.loads(call.function.arguments)
+                    args = json.loads(call.arguments)
                     q = args["query"]
                     steps.append({"type": "tool_call", "query": q})
-                    return call.id, q, self._search_web(q)
+                    return call.call_id, q, self._search_web(q)
 
                 with ThreadPoolExecutor() as pool:
-                    results = list(pool.map(fetch, msg.tool_calls))
+                    results = list(pool.map(fetch, calls))
 
-                # append each tool result in the SAME ORDER as tool_calls
+                input_items = []
                 for call_id, q, result in results:
                     steps.append({"type": "tool_result", "content": result})
-                    messages.append(
+                    input_items.append(
                         {
-                            "role": "tool",
-                            "tool_call_id": call_id,
-                            "content": result,
+                            "type": "function_call_output",
+                            "call_id": call_id,
+                            "output": result,
                         }
                     )
                 continue
 
             # no tool calls → final answer
-            answer = msg.content.strip()
+            answer = (resp.output_text or "").strip()
             steps.append({"type": "assistant_answer", "content": answer})
             result: dict[str, t.Any] = {"question": question, "answer": answer, "steps": steps}
             return result
@@ -136,7 +142,7 @@ class ResearchAgent:
 def _cli():
     p = argparse.ArgumentParser(description="ResearchAgent CLI")
     p.add_argument("-q", "--query", required=True)
-    p.add_argument("-m", "--model", default="gpt-4o", choices=["o3", "o4-mini", "gpt-4o"])
+    p.add_argument("-m", "--model", default="gpt-6.2-sol", choices=["gpt-6.2-sol", "gpt-5.6-terra", "gpt-6-luna"])
     p.add_argument("-n", "--topn", type=int, default=10)
     p.add_argument("-o", "--outfile", type=Path)
     p.add_argument("-d", "--debug", action="store_true")
